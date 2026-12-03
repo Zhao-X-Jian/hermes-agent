@@ -34,6 +34,7 @@ from agent.error_classifier import (
     PROVIDER_STREAM_NON_JSON_ERROR_CODE,
 )
 from agent.errors import EmptyStreamError
+from agent.chat_completion_stale_response import is_responsive_provider_error
 from agent.turn_context import substitute_api_content
 from agent.gemini_native_adapter import is_native_gemini_base_url
 from agent.model_metadata import is_local_endpoint
@@ -702,16 +703,9 @@ def _codex_wait_notice_recovery(
 
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
-# A session wedged against an unresponsive provider hits the stale detector
-# on every call and loops forever (observed: 494 consecutive failures over
-# 3+ days, each burning the full stale timeout × retries with no response).
-# The agent carries ``_consecutive_stale_streams``: incremented on every
-# stale kill, reset only when a call actually completes (or when the
-# provider is swapped — switch_model / try_activate_fallback /
-# restore_primary_runtime — since the streak measured the OLD provider).
-# Past the give-up threshold, calls abort immediately instead of re-waiting
-# out the stale timeout. One half-open probe per cooldown lets a recovered
-# provider close the breaker without hammering one that remains unhealthy.
+# Stale kills accumulate across calls; a half-open probe permits recovery.
+# Any real HTTP response (even 429/503/401) ends the no-response condition:
+# the normal retry/rate-limit/fallback policy then owns that error.
 
 _STALE_CIRCUIT_RECOVERY_COOLDOWN_S = 60.0
 _STALE_CIRCUIT_STATE_LOCK = threading.Lock()
@@ -1320,10 +1314,11 @@ def direct_api_call(agent, api_kwargs: dict):
         response = _dispatch_nonstreaming_api_request(
             agent, api_kwargs, make_client=_make_client
         )
-    except Exception:
+    except Exception as error:
         if getattr(agent, "_interrupt_requested", False):
             raise InterruptedError("Agent interrupted during API call") from None
         with request_client_lock:
+            request_state["done"] = True
             was_stale = request_state["stale"]
         if was_stale:
             # The transport error is the expected consequence of our own
@@ -1335,6 +1330,8 @@ def direct_api_call(agent, api_kwargs: dict):
                 f"{int(time.time() - call_start)}s with no response "
                 f"(threshold: {int(stale_timeout)}s)"
             ) from None
+        if is_responsive_provider_error(error):
+            _reset_stale_streak(agent)
         raise
     else:
         if getattr(agent, "_interrupt_requested", False):
@@ -1851,9 +1848,10 @@ def interruptible_api_call(agent, api_kwargs: dict):
             _join_worker_for_relay_teardown(t, label="Non-streaming")
             raise InterruptedError("Agent interrupted during API call")
     if result["error"] is not None:
+        if is_responsive_provider_error(result["error"]):
+            _reset_stale_streak(agent)
         raise result["error"]
-    # Success — clear the circuit breaker (#58962): the provider proved
-    # responsive.  See the canonical comment block above ``_stale_streak()``.
+    # Success also resolves the no-response condition (#58962).
     if result["response"] is not None:
         _reset_stale_streak(agent)
     return result["response"]
@@ -3637,6 +3635,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 )
                 raise InterruptedError("Agent interrupted during Bedrock API call (post-worker)")
             if result["error"] is not None:
+                if is_responsive_provider_error(result["error"]):
+                    _reset_stale_streak(agent)
                 raise result["error"]
             # Success — clear the cross-turn breaker (#58962): Bedrock proved
             # responsive.  Mirrors the OpenAI/Anthropic success reset below so a
@@ -5265,6 +5265,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
     if result["error"] is not None:
+        if is_responsive_provider_error(result["error"]):
+            _reset_stale_streak(agent)
         if deltas_were_sent["yes"]:
             # Streaming failed AFTER some tokens were already delivered to
             # the platform.  Re-raising would let the outer retry loop make
@@ -5364,8 +5366,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             _reset_stale_streak(agent)
             return _stub
         raise result["error"]
-    # Success — clear the circuit breaker (#58962): the provider proved
-    # responsive.  See the canonical comment block above ``_stale_streak()``.
+    # Success also resolves the no-response condition (#58962).
     if result["response"] is not None:
         _reset_stale_streak(agent)
     return result["response"]
